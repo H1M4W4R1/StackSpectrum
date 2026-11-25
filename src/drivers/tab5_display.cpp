@@ -6,6 +6,7 @@
 #include <esp_heap_caps.h>
 #include <lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>
 #include <lvgl.h>
+#include <algorithm>
 
 extern "C" void* analyzer_lvgl_alloc(size_t bytes) {
     return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -19,8 +20,8 @@ void* framebuffer;
 unsigned nativeRotation;
 uint32_t dmaFlushes;
 lv_indev_t* touchDevice;
-lv_point_t testPoint;
-uint32_t testUntil;
+lv_point_t testPoint, testEnd;
+uint32_t testStart, testDuration;
 bool testRelease;
 
 void setupAccelerator() {
@@ -73,8 +74,12 @@ void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels) {
 
 void readTouch(lv_indev_t*, lv_indev_data_t* data) {
     if (testRelease) {
-        data->point = testPoint;
-        const bool down = static_cast<int32_t>(millis() - testUntil) < 0;
+        const uint32_t elapsed = millis() - testStart;
+        const int travel = std::max(1, static_cast<int>(testDuration) - 150);
+        const int progress = std::clamp(static_cast<int>(elapsed) - 50, 0, travel);
+        data->point = {testPoint.x + (testEnd.x - testPoint.x) * progress / travel,
+                       testPoint.y + (testEnd.y - testPoint.y) * progress / travel};
+        const bool down = elapsed < testDuration;
         data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
         testRelease = down;
         return;
@@ -109,9 +114,11 @@ bool beginDisplay(uint8_t brightness) {
 
 void setBacklight(uint8_t brightness) { M5.Display.setBrightness(brightness); }
 
-void injectTouch(int x, int y) {
+void injectTouch(int x, int y, int endX, int endY, uint32_t duration) {
     testPoint = {x, y};
-    testUntil = millis() + 100;
+    testEnd = {endX, endY};
+    testStart = millis();
+    testDuration = duration;
     testRelease = true;
 }
 

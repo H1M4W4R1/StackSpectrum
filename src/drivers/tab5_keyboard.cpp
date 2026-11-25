@@ -6,7 +6,12 @@
 namespace analyzer::tab5 {
 namespace {
 constexpr uint8_t kKeyboardAddress = 0x6d;
+constexpr uint8_t kRgbBrightness = 0x03;
+constexpr uint8_t kRgbMode = 0x11;
+constexpr uint32_t kUnsetColor = UINT32_MAX;
 bool keyboardPresent, i2cReady;
+bool customRgb;
+uint32_t shownColor = kUnsetColor, retryLedAt = 0;
 
 bool keyboardWrite(uint8_t reg, uint8_t value) {
     Wire.beginTransmission(kKeyboardAddress);
@@ -23,6 +28,17 @@ bool keyboardRead(uint8_t reg, uint8_t* data, uint8_t length) {
     return true;
 }
 
+void updateLeds(uint32_t color, uint32_t now) {
+    if (color == shownColor || static_cast<int32_t>(now - retryLedAt) < 0) return;
+    if (!customRgb) customRgb = keyboardWrite(kRgbMode, 1) && keyboardWrite(kRgbBrightness, 20);
+    bool ok = customRgb;
+    // Each LED has three BGR registers, with a gap between the two LED banks.
+    for (const uint8_t base : {0x60, 0x64}) {
+        for (unsigned i = 0; i < 3 && ok; ++i) ok = keyboardWrite(base + i, static_cast<uint8_t>(color >> (8 * i)));
+    }
+    if (ok) shownColor = color;
+    else retryLedAt = now + 1000;
+}
 }
 
 void beginKeyboard() {
@@ -32,7 +48,7 @@ void beginKeyboard() {
 
 bool hasKeyboard() { return keyboardPresent; }
 
-void pollKeyboard(void (*onKey)(const char*)) {
+void pollKeyboard(void (*onKey)(const char*), uint32_t ledColor) {
     if (!i2cReady) return;
     const uint32_t now = millis();
     static uint32_t next = 0;
@@ -43,7 +59,14 @@ void pollKeyboard(void (*onKey)(const char*)) {
         if (Wire.endTransmission() != 0) return;
         keyboardPresent = keyboardWrite(0x10, 2) && keyboardWrite(0x02, 0) &&
                           keyboardWrite(0x01, 0) && keyboardWrite(0x00, 4);
-        if (keyboardPresent) Serial.println("KEYBOARD I2C attached at 0x6D");
+        if (keyboardPresent) {
+            customRgb = false;
+            shownColor = kUnsetColor;
+            retryLedAt = now;
+            next = now + 25;
+            updateLeds(ledColor, now);
+            Serial.println("KEYBOARD I2C attached at 0x6D");
+        }
         return;
     }
     uint8_t count = 0;
@@ -60,6 +83,7 @@ void pollKeyboard(void (*onKey)(const char*)) {
         if (keyboardRead(0x50, data, length)) onKey(reinterpret_cast<const char*>(data + 1));
     }
     if (count <= 8) keyboardWrite(0x01, 0);
+    updateLeds(ledColor, now);
 }
 
 }

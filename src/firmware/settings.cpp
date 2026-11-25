@@ -5,7 +5,7 @@
 namespace analyzer {
 namespace { Preferences prefs; }
 
-Settings loadSettings() {
+Settings loadSettings(DisplayView& view, PacketReceiverSettings& packet) {
     Settings config;
     prefs.begin("analyzer", false);
     Settings saved{};
@@ -21,16 +21,31 @@ Settings loadSettings() {
             config = saved;
         }
     }
+    const auto savedView = prefs.getUChar("view", UINT8_MAX);
+    view = savedView <= static_cast<uint8_t>(DisplayView::Both) ? static_cast<DisplayView>(savedView)
+         : config.legacyWaterfall ? DisplayView::Both : DisplayView::Spectrum;
+    packet = {433920000, config.gain, config.ppm, config.rate, config.step};
+    PacketReceiverSettings savedPacket{};
+    if (prefs.getBytesLength("packetRx") == sizeof(savedPacket) &&
+        prefs.getBytes("packetRx", &savedPacket, sizeof(savedPacket)) == sizeof(savedPacket) &&
+        savedPacket.frequency >= 24000000 && savedPacket.frequency <= 1765000000 &&
+        savedPacket.rate < std::size(kRates) && savedPacket.step < std::size(kSteps) &&
+        savedPacket.gain >= -1 && savedPacket.gain <= 500 && savedPacket.ppm >= -200 && savedPacket.ppm <= 200) {
+        packet = savedPacket;
+    }
     config.muted = true;
     config.generation = 1;
     return config;
 }
 
-void saveSettings(Settings saved) {
+void saveSettings(Settings saved, DisplayView view, const PacketReceiverSettings& packet) {
     saved.muted = true;
     saved.reservedOrientation = 3;
+    saved.legacyWaterfall = view != DisplayView::Spectrum;
     prefs.putBytes("settings", &saved, sizeof(saved));
     prefs.putUInt("schema", 2);
+    prefs.putUChar("view", static_cast<uint8_t>(view));
+    prefs.putBytes("packetRx", &packet, sizeof(packet));
 }
 
 }

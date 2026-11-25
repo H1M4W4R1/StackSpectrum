@@ -2,6 +2,6 @@
 #include "firmware/types.hpp"
 
 namespace analyzer {
-Settings loadSettings();
-void saveSettings(Settings settings);
+Settings loadSettings(DisplayView& view, PacketReceiverSettings& packet);
+void saveSettings(Settings settings, DisplayView view, const PacketReceiverSettings& packet);
 }

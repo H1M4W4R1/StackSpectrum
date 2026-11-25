@@ -113,6 +113,7 @@ struct Dsp {
                     [](const LoRaPacket& frame, void* context) {
                         auto* dsp = static_cast<Dsp*>(context);
                         Packet packet{dsp->settings.frequency};
+                        packet.generation = dsp->settings.generation;
                         packet.length = frame.length;
                         memcpy(packet.payload, frame.data, frame.length);
                         int used = snprintf(packet.text, sizeof(packet.text), "LoRa SF%u  SW %02X  %u B  %s    ",
@@ -218,6 +219,7 @@ struct Dsp {
         OokFrame frame;
         if (!ook.feed(ookHigh, now, frame)) return;
         Packet packet{settings.frequency};
+        packet.generation = settings.generation;
         snprintf(packet.text, sizeof(packet.text), "OOK 24-bit  %06lX   ID %05lX  key %lX   T %lu us",
                  static_cast<unsigned long>(frame.code), static_cast<unsigned long>(frame.code >> 4),
                  static_cast<unsigned long>(frame.code & 15),

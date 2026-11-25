@@ -16,6 +16,15 @@ enum class Detector : uint8_t { Peak, Average, MaxHold, QuasiPeak };
 enum class Demod : uint8_t { Off, Wfm, Nfm, Am, Ask, Ook, Fsk, Dsb };
 enum class Decoder : uint8_t { Off, FixedCode, LoRa };
 enum class Limit : uint8_t { Off, ClassB, ClassA, Both };
+enum class DisplayView : uint8_t { Spectrum, Waterfall, Both };
+
+struct PacketReceiverSettings {
+    uint32_t frequency = 433920000;
+    int16_t gain = 280;
+    int16_t ppm = 0;
+    uint8_t rate = 1;
+    uint8_t step = 4;
+};
 
 struct Settings {
     uint32_t frequency = 100000000;
@@ -38,7 +47,7 @@ struct Settings {
     Decoder decoder = Decoder::Off;
     Limit limits = Limit::Off;
     bool calibrated = false;
-    bool waterfall = true;
+    bool legacyWaterfall = true; // Read when migrating a record without a display view.
     bool muted = true;
     uint16_t generation = 1;
 };
@@ -69,6 +78,7 @@ struct Packet {
     char text[116]{};
     uint8_t payload[255]{};
     uint8_t length = 0;
+    uint16_t generation = 0;
 };
 
 }

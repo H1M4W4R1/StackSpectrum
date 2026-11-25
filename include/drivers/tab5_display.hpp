@@ -9,6 +9,6 @@ constexpr uint8_t kRotation = 3;
 bool beginDisplay(uint8_t brightness);
 void setBacklight(uint8_t brightness);
 void captureDisplay();
-void injectTouch(int x, int y);
+void injectTouch(int x, int y, int endX, int endY, uint32_t duration);
 uint32_t acceleratedFlushes();
 }
