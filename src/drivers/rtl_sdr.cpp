@@ -6,6 +6,7 @@
 #include <atomic>
 #include <new>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <esp_rtl_sdr.h>
 #include <esp_rtl_sdr_acquisition.h>
 
@@ -14,6 +15,8 @@ namespace {
 
 constexpr uint32_t kTransferBytes = 16384;
 constexpr unsigned kIqSlots = 8;
+// The driver can spend up to 1.1 s draining USB transfers for a control change.
+constexpr uint32_t kIqStallMs = 1800;
 constexpr BaseType_t kUsbCore = 0;
 constexpr BaseType_t kDspCore = 0;
 
@@ -101,8 +104,11 @@ void runUsb(void*) {
 
     Settings wanted, active;
     uint32_t rate = 0, stream = 0, settling = 0, nextTry = 0, nextMetrics = 0;
-    uint32_t lastData = 0, waitingSince = millis(), lastYield = 0;
-    esp_err_t lastStart = ESP_OK;
+    uint32_t lastIqProgress = 0, waitingSince = millis(), lastYield = 0;
+    uint32_t lastCenter = 0, lastFlags = 0;
+    int64_t watchdogSince = 0;
+    esp_err_t lastStart = ESP_OK, lastRead = ESP_OK;
+    const char* iqRestartReason = nullptr;
     for (;;) {
         if (millis() - lastYield >= 8) {
             vTaskDelay(1);
@@ -122,7 +128,8 @@ void runUsb(void*) {
                 active = wanted;
                 ++stream;
                 settling = kTransferBytes;
-                lastData = millis();
+                lastIqProgress = millis();
+                watchdogSince = esp_timer_get_time();
                 Serial.printf("RETUNE %lu Hz\n", static_cast<unsigned long>(iqCenter(active)));
             } else {
                 restart = true;
@@ -130,14 +137,16 @@ void runUsb(void*) {
             }
         }
         status.reconnects = disconnects;
-        if (status.streaming && (disconnected || restart || millis() - lastData > 900)) {
+        if (status.streaming && (disconnected || restart || iqRestartReason)) {
+            if (!disconnected && !restart) ++status.iqRestarts;
             const esp_err_t stop = esp_rtl_sdr_stop(handle, 1200);
             status.streaming = false;
             status.model[0] = 0;
             waitingSince = millis();
             nextTry = waitingSince + (disconnected ? 350 : 0);
             showStatus(status, disconnected ? "RTL-SDR disconnected; reconnecting"
-                                          : restart ? "Reconfiguring receiver" : "IQ timeout; reconnecting", stop);
+                                          : restart ? "Reconfiguring receiver" : iqRestartReason, stop);
+            iqRestartReason = nullptr;
         }
         if (!status.streaming) {
             if (static_cast<int32_t>(millis() - nextTry) >= 0) {
@@ -148,7 +157,7 @@ void runUsb(void*) {
                 if (start == ESP_OK) {
                     lastStart = ESP_OK;
                     status.streaming = true;
-                    status.bytes = status.drops = status.errors = 0;
+                    status.bytes = status.drops = status.errors = status.usbTimeouts = 0;
                     active = wanted;
                     ++stream;
                     esp_rtl_sdr_device_info_t info{};
@@ -156,10 +165,14 @@ void runUsb(void*) {
                         snprintf(status.model, sizeof(status.model), "%.35s", info.product);
                     rate = kRates[active.rate];
                     esp_rtl_sdr_get_sample_rate(handle, &rate);
-                    lastData = millis();
                     const auto gain = active.gain < 0
                         ? esp_rtl_sdr_set_tuner_gain_mode(handle, ESP_RTL_SDR_GAIN_MODE_AUTO)
                         : esp_rtl_sdr_set_tuner_gain(handle, active.gain);
+                    lastIqProgress = millis();
+                    watchdogSince = esp_timer_get_time();
+                    nextMetrics = lastIqProgress + 1000;
+                    lastRead = ESP_OK;
+                    lastCenter = lastFlags = 0;
                     settling = 2 * kTransferBytes;
                     showStatus(status, gain == ESP_OK ? "Live IQ" : "Live IQ / gain unavailable", gain);
                     Serial.printf("TUNE %lu Hz IQ %lu S/s %s\n",
@@ -182,9 +195,14 @@ void runUsb(void*) {
             esp_rtl_sdr_sample_meta_t meta;
             esp_rtl_sdr_sample_meta_default(&meta);
             size_t received = 0;
-            const auto read = esp_rtl_sdr_read_ex(handle, block->data, kTransferBytes, 40, &received, &meta);
-            if (read == ESP_OK && received && meta.center_frequency_hz == iqCenter(active)) {
-                lastData = millis();
+            lastRead = esp_rtl_sdr_read_ex(handle, block->data, kTransferBytes, 40, &received, &meta);
+            const bool readData = lastRead == ESP_OK && received != 0;
+            if (readData) {
+                lastCenter = meta.center_frequency_hz;
+                lastFlags = meta.flags;
+            }
+            if (readData && lastCenter == iqCenter(active)) {
+                lastIqProgress = millis();
                 if (settling) settling -= std::min<size_t>(settling, received);
                 else {
                     block->settings = active;
@@ -199,16 +217,40 @@ void runUsb(void*) {
                 }
             }
             if (block) xQueueSend(freeIq, &block, 0);
-            if (read != ESP_OK) vTaskDelay(1);
+            if (lastRead != ESP_OK) vTaskDelay(1);
+        } else {
+            // All blocks are with DSP. USB progress is checked independently below.
+            lastIqProgress = millis();
         }
-        if (static_cast<int32_t>(millis() - nextMetrics) >= 0) {
-            nextMetrics = millis() + 1000;
+        const uint32_t now = millis();
+        const bool iqStalled = now - lastIqProgress >= kIqStallMs;
+        if (iqStalled || static_cast<int32_t>(now - nextMetrics) >= 0) {
+            nextMetrics = now + 1000;
             esp_rtl_sdr_stream_stats_t counters{};
             esp_rtl_sdr_stream_stats_default(&counters);
-            if (esp_rtl_sdr_get_stream_stats(handle, &counters) == ESP_OK) {
+            const auto stats = esp_rtl_sdr_get_stream_stats(handle, &counters);
+            const auto usbIdleMs = (esp_timer_get_time() -
+                std::max(watchdogSince, counters.last_transfer_timestamp_us)) / 1000;
+            if (stats == ESP_OK) {
                 status.bytes = counters.bytes_received;
                 status.drops = counters.ring_overrun_blocks + counters.pull_lock_miss_blocks + counters.slot_starve_blocks;
                 status.errors = counters.usb_transfer_errors;
+                status.usbTimeouts = counters.usb_timeouts;
+                if (usbIdleMs >= kIqStallMs) iqRestartReason = "USB IQ stalled; reconnecting";
+            }
+            if (iqStalled && !iqRestartReason) {
+                iqRestartReason = lastRead == ESP_OK && lastCenter != iqCenter(active)
+                    ? "IQ tuning metadata mismatch; reconnecting" : "IQ delivery stalled; reconnecting";
+            }
+            if (iqRestartReason) {
+                Serial.printf("IQ STALL usb_idle_ms=%lld iq_idle_ms=%lu bytes=%llu drops=%lu "
+                              "usb_errors=%lu usb_timeouts=%lu read=%s stats=%s center=%lu expected=%lu flags=%08lx\n",
+                    stats == ESP_OK ? static_cast<long long>(usbIdleMs) : -1LL,
+                    static_cast<unsigned long>(now - lastIqProgress), status.bytes,
+                    static_cast<unsigned long>(status.drops), static_cast<unsigned long>(status.errors),
+                    static_cast<unsigned long>(status.usbTimeouts), esp_rtl_sdr_err_to_name(lastRead),
+                    esp_rtl_sdr_err_to_name(stats), static_cast<unsigned long>(lastCenter),
+                    static_cast<unsigned long>(iqCenter(active)), static_cast<unsigned long>(lastFlags));
             }
             xQueueOverwrite(statusQueue, &status);
         }

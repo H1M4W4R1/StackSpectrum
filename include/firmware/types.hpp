@@ -37,7 +37,7 @@ struct Settings {
     uint8_t range = 80;
     uint8_t volume = 20;
     uint8_t brightness = 180;
-    uint8_t reservedOrientation = 3; // Keep the existing NVS record layout.
+    uint8_t ookBits = 0; // 0 selects Auto. Uses the former orientation byte in NVS.
     int8_t squelch = -85;
     uint8_t slicer = 35;
     uint8_t loraSf = 7;
@@ -68,7 +68,9 @@ struct RadioStatus {
     uint64_t bytes = 0;
     uint32_t drops = 0;
     uint32_t errors = 0;
+    uint32_t usbTimeouts = 0;
     uint32_t reconnects = 0;
+    uint32_t iqRestarts = 0;
     bool needsUsbPowerCycle = false;
     bool streaming = false;
 };

@@ -1,4 +1,5 @@
 #include "firmware/settings.hpp"
+#include "firmware/decoders/ook.hpp"
 #include <Preferences.h>
 #include <iterator>
 
@@ -19,6 +20,7 @@ Settings loadSettings(DisplayView& view, PacketReceiverSettings& packet) {
             saved.slicer >= 10 && saved.slicer <= 90 && saved.gain >= -1 && saved.gain <= 500 &&
             saved.loraSf >= 7 && saved.loraSf <= 12 && saved.loraBandwidth < std::size(kLoRaBandwidths)) {
             config = saved;
+            if (config.ookBits < kOokMinBits || config.ookBits > kOokMaxBits) config.ookBits = 0;
         }
     }
     const auto savedView = prefs.getUChar("view", UINT8_MAX);
@@ -40,7 +42,6 @@ Settings loadSettings(DisplayView& view, PacketReceiverSettings& packet) {
 
 void saveSettings(Settings saved, DisplayView view, const PacketReceiverSettings& packet) {
     saved.muted = true;
-    saved.reservedOrientation = 3;
     saved.legacyWaterfall = view != DisplayView::Spectrum;
     prefs.putBytes("settings", &saved, sizeof(saved));
     prefs.putUInt("schema", 2);

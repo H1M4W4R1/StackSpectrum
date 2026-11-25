@@ -1,6 +1,6 @@
 #include "firmware/dsp.hpp"
 #include "firmware/decoders/lora_rx.hpp"
-#include "firmware/decoders/ook24.hpp"
+#include "firmware/decoders/ook.hpp"
 #include "drivers/rtl_sdr.hpp"
 #include "drivers/tab5_audio.hpp"
 
@@ -55,7 +55,7 @@ struct Dsp {
     void (*onSpectrum)(const Spectrum&) = nullptr;
     void (*onPacket)(const Packet&) = nullptr;
 
-    Ook24 ook;
+    OokDecoder ook;
     Complex ookSum{}, ookFilter{};
     float ookFloor = 1, ookPeak = 0, ookAlpha = 0;
     unsigned ookCount = 0, ookDecimation = 1;
@@ -94,7 +94,7 @@ struct Dsp {
         phase = decimation = audioSize = audioPhase = 0;
         sumI = sumQ = previousI = previousQ = audioDc = power = envelopePeak = 0;
         envelopeFloor = 1;
-        ook = {};
+        ook = OokDecoder(config.ookBits);
         ookSum = ookFilter = {};
         ookFloor = 1;
         ookPeak = 0;
@@ -220,10 +220,16 @@ struct Dsp {
         if (!ook.feed(ookHigh, now, frame)) return;
         Packet packet{settings.frequency};
         packet.generation = settings.generation;
-        snprintf(packet.text, sizeof(packet.text), "OOK 24-bit  %06lX   ID %05lX  key %lX   T %lu us",
-                 static_cast<unsigned long>(frame.code), static_cast<unsigned long>(frame.code >> 4),
-                 static_cast<unsigned long>(frame.code & 15),
-                 static_cast<unsigned long>(frame.pulseSamples * 1000000 / (tunedRate / ookDecimation)));
+        const auto pulseUs = static_cast<unsigned long>(frame.pulseSamples * 1000000 / (tunedRate / ookDecimation));
+        if (frame.bits == 24) {
+            snprintf(packet.text, sizeof(packet.text), "OOK 24-bit  %06lX   ID %05lX  key %lX   T %lu us",
+                     static_cast<unsigned long>(frame.code), static_cast<unsigned long>(frame.code >> 4),
+                     static_cast<unsigned long>(frame.code & 15), pulseUs);
+        } else {
+            snprintf(packet.text, sizeof(packet.text), "OOK %u-bit  %0*llX   T %lu us",
+                     static_cast<unsigned>(frame.bits), (frame.bits + 3) / 4,
+                     static_cast<unsigned long long>(frame.code), pulseUs);
+        }
         onPacket(packet);
     }
 

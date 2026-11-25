@@ -3,6 +3,7 @@
 #include "drivers/tab5_audio.hpp"
 #include "drivers/tab5_display.hpp"
 #include "drivers/tab5_keyboard.hpp"
+#include "firmware/decoders/ook.hpp"
 #include "firmware/settings.hpp"
 
 #include <Arduino.h>
@@ -45,7 +46,7 @@ lv_obj_t *screen, *spectrumPage, *packetPage, *graph, *waterfall, *waterNow, *wa
 lv_obj_t *frequencyText, *radioText, *radioDot, *markerText, *frequencyUnit;
 lv_obj_t *detectorText, *demodText, *clipText, *subtitleText, *freezeText, *audioOutputSelect;
 lv_obj_t *shade, *overlay, *frequencyEntry, *frequencyHint, *packetText, *packetTuning, *packetStatus, *packetDot;
-lv_obj_t* packetDecoders[2];
+lv_obj_t* packetDecoder;
 lv_obj_t* tickLabels[7];
 uint16_t* waterPixels;
 lv_image_dsc_t waterImage{};
@@ -263,9 +264,7 @@ void updateHeader() {
     if (!packetMode) updateScales();
     lv_label_set_text(detectorText, kDetector[index(config.detector)]);
     lv_label_set_text(demodText, kDemod[index(config.demod)]);
-    for (unsigned i = 0; i < std::size(packetDecoders); ++i) {
-        lv_obj_set_state(packetDecoders[i], LV_STATE_CHECKED, index(config.decoder) == i + 1);
-    }
+    lv_dropdown_set_selected(packetDecoder, config.decoder == Decoder::LoRa ? 1 : 0);
 }
 
 void clearTrace() {
@@ -339,6 +338,7 @@ void closeOverlay() {
 
 void panel(const char* title, int x, int y, int width, int height, const char* closeText = "Close") {
     closeOverlay();
+    if (lv_dropdown_is_open(packetDecoder)) lv_dropdown_close(packetDecoder);
     if (gesture.target) {
         gesture = {};
         updateFrequency();
@@ -485,7 +485,7 @@ void styleDropdown(lv_obj_t* object) {
 }
 
 enum class Option : uintptr_t { Rate, Step, Gain, Detector, Demod, Decoder, Limits,
-    Reference, Range, Ppm, Volume, Brightness, Squelch, Slicer, Offset, Calibrated, View, AudioOutput, LoRaSf, LoRaBw };
+    Reference, Range, Ppm, Volume, Brightness, Squelch, Slicer, Offset, Calibrated, View, AudioOutput, LoRaSf, LoRaBw, OokBits };
 constexpr int kGains[] = {-1, 0, 90, 190, 280, 370, 490};
 struct OptionChange { Option option; int value; bool pending; };
 OptionChange optionChange{};
@@ -531,7 +531,11 @@ void changeOption(Option option, int value) {
             reset = true;
             break;
         case Option::Demod: config.demod = static_cast<Demod>(value); reset = true; break;
-        case Option::Decoder: config.decoder = static_cast<Decoder>(value); reset = true; break;
+        case Option::Decoder:
+            if (index(config.decoder) == static_cast<unsigned>(value)) return;
+            config.decoder = static_cast<Decoder>(value);
+            reset = true;
+            break;
         case Option::Limits: config.limits = static_cast<Limit>(value); break;
         case Option::Reference: config.reference = value; break;
         case Option::Range: config.range = value; break;
@@ -540,6 +544,7 @@ void changeOption(Option option, int value) {
         case Option::Brightness: config.brightness = value; tab5::setBacklight(config.brightness); break;
         case Option::Squelch: config.squelch = value; reset = true; break;
         case Option::Slicer: config.slicer = value; reset = true; break;
+        case Option::OokBits: config.ookBits = value ? kOokMinBits + value - 1 : 0; reset = true; break;
         case Option::Offset: config.calibration = value; break;
         case Option::Calibrated: config.calibrated = value; break;
         case Option::View:
@@ -558,19 +563,25 @@ void changeOption(Option option, int value) {
     }
 }
 
-lv_obj_t* dropdown(int x, int y, const char* title, const char* options, unsigned selected, Option option) {
-    label(overlay, x, y, title, &lv_font_montserrat_16, kMuted);
-    auto* object = lv_dropdown_create(overlay);
-    lv_obj_set_pos(object, x, y + 23);
-    lv_obj_set_size(object, 350, 39);
+lv_obj_t* createDropdown(lv_obj_t* parent, const char* options, unsigned selected, Option option) {
+    auto* object = lv_dropdown_create(parent);
     lv_dropdown_set_options(object, options);
     lv_dropdown_set_selected(object, selected);
     styleDropdown(object);
     lv_obj_add_event_cb(object, [](lv_event_t* event) {
         auto* object = lv_event_get_target_obj(event);
         const auto id = static_cast<Option>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
-        requestOption(id, lv_dropdown_get_selected(object));
+        const int selected = lv_dropdown_get_selected(object);
+        requestOption(id, id == Option::Decoder ? selected + index(Decoder::FixedCode) : selected);
     }, LV_EVENT_VALUE_CHANGED, reinterpret_cast<void*>(index(option)));
+    return object;
+}
+
+lv_obj_t* dropdown(int x, int y, const char* title, const char* options, unsigned selected, Option option) {
+    label(overlay, x, y, title, &lv_font_montserrat_16, kMuted);
+    auto* object = createDropdown(overlay, options, selected, option);
+    lv_obj_set_pos(object, x, y + 23);
+    lv_obj_set_size(object, 350, 39);
     return object;
 }
 
@@ -624,6 +635,14 @@ void showSettings() {
             label(overlay, 428, 249, "Explicit header\n250 kHz requires 1.024 MS/s or higher.", &lv_font_montserrat_16, kMuted);
         } else {
             number(428, 93, "OOK threshold (%)", config.slicer, 10, 90, 5, Option::Slicer);
+            char bitOptions[sizeof("Auto") + 3 * (kOokMaxBits - kOokMinBits + 1)] = "Auto";
+            size_t length = sizeof("Auto") - 1;
+            for (unsigned bits = kOokMinBits; bits <= kOokMaxBits; ++bits) {
+                length += snprintf(bitOptions + length, sizeof(bitOptions) - length, "\n%u", bits);
+            }
+            const unsigned selected = config.ookBits ? config.ookBits - kOokMinBits + 1 : 0;
+            auto* width = dropdown(428, 171, "Frame width (bits)", bitOptions, selected, Option::OokBits);
+            lv_obj_set_style_max_height(lv_dropdown_get_list(width), 260, LV_PART_MAIN);
         }
         return;
     }
@@ -670,6 +689,7 @@ void updateStatus() {
 void setPacketMode(bool enabled) {
     if (packetMode == enabled) return;
     closeOverlay();
+    if (lv_dropdown_is_open(packetDecoder)) lv_dropdown_close(packetDecoder);
     gesture = {};
     packetMode = enabled;
     if (enabled && config.decoder == Decoder::Off) config.decoder = Decoder::FixedCode;
@@ -700,17 +720,10 @@ void buildPacketPage() {
     packetPage = plain(screen, 0, 0, kWidth, kHeight);
     lv_obj_add_flag(packetPage, LV_OBJ_FLAG_HIDDEN);
     buildPageHeader(packetPage, "RF PACKETS", "Spectrum", packetDot, packetStatus, packetTuning);
-    const char* const decoders[] = {"OOK 24-bit", "LoRa"};
-    for (unsigned i = 0; i < std::size(decoders); ++i) {
-        auto* caption = button(packetPage, 540 + i * 200, 66, 188, 56, decoders[i], [](lv_event_t* event) {
-            const auto decoder = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
-            if (index(config.decoder) != decoder) requestOption(Option::Decoder, decoder);
-        }, reinterpret_cast<void*>(i + 1), kInk, &lv_font_montserrat_24);
-        auto* control = lv_obj_get_parent(caption);
-        lv_obj_set_style_bg_color(control, color(0x163434), LV_STATE_CHECKED);
-        lv_obj_set_style_border_color(control, color(kCyan), LV_STATE_CHECKED);
-        packetDecoders[i] = control;
-    }
+    packetDecoder = createDropdown(packetPage, "OOK\nLoRa", config.decoder == Decoder::LoRa, Option::Decoder);
+    lv_obj_set_size(packetDecoder, 206, 56);
+    lv_obj_align(packetDecoder, LV_ALIGN_TOP_RIGHT, -30, 66);
+    lv_obj_set_style_text_font(packetDecoder, &lv_font_montserrat_24, LV_PART_MAIN);
     label(packetPage, 28, 140, "Receiver presets", &lv_font_montserrat_16, kMuted);
     static uint32_t presets[] = {315000000, 433920000, 868100000, 915000000};
     static const char* const captions[] = {"315 MHz", "433.92 MHz", "868.1 MHz", "915 MHz"};
@@ -925,7 +938,7 @@ void serialCommand(const char* command) {
     else if (!strcmp(command, "status")) {
         const auto audio = tab5::audioStatus();
         const Settings receiver = receiverSettings();
-        Serial.printf("STATUS freq=%lu center=%lu rate=%lu live=%u iq=%llu drops=%lu usb=%lu disconnects=%lu frames=%lu peak=%.0f peak_db=%.1f marker=%s detector=%u waterfall=%u view=%s muted=%u output=%s jack=%u audio=%lu pcm=%u amp=%u codec=%02x mclk=%02x ppa=%lu mode=%s decoder=%u demod=%u keyboard=%u\n",
+        Serial.printf("STATUS freq=%lu center=%lu rate=%lu live=%u iq=%llu drops=%lu usb=%lu disconnects=%lu frames=%lu peak=%.0f peak_db=%.1f marker=%s detector=%u waterfall=%u view=%s muted=%u output=%s jack=%u audio=%lu pcm=%u amp=%u codec=%02x mclk=%02x ppa=%lu mode=%s decoder=%u demod=%u keyboard=%u usb_timeouts=%lu iq_restarts=%lu\n",
             static_cast<unsigned long>(receiver.frequency), static_cast<unsigned long>(iqCenter(receiver)),
             static_cast<unsigned long>(kRates[receiver.rate]), radio.streaming, radio.bytes,
             static_cast<unsigned long>(radio.drops), static_cast<unsigned long>(radio.errors),
@@ -937,7 +950,8 @@ void serialCommand(const char* command) {
             kAudioOutputs[index(receiver.muted ? AudioOutput::Mute : audioOutput())],
             tab5::headphonesPresent(), static_cast<unsigned long>(audio.blocks), audio.pcmPeak, audio.amplifier,
             audio.codecControl, audio.codecClock, static_cast<unsigned long>(tab5::acceleratedFlushes()),
-            packetMode ? "packets" : "spectrum", index(receiver.decoder), index(receiver.demod), tab5::hasKeyboard());
+            packetMode ? "packets" : "spectrum", index(receiver.decoder), index(receiver.demod), tab5::hasKeyboard(),
+            static_cast<unsigned long>(radio.usbTimeouts), static_cast<unsigned long>(radio.iqRestarts));
     }
 }
 
