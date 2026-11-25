@@ -1,6 +1,6 @@
 # Third-party notices
 
-The LoRa framing routines in `src/lora_rx.cpp` are adapted from [lr2021-re](https://github.com/beala/lr2021-re/blob/0e71835dbc08315523dc209915beeb303d717194/tools/lora_decode.py).
+The LoRa framing routines in `src/firmware/decoders/lora_rx.cpp` are adapted from [lr2021-re](https://github.com/beala/lr2021-re/blob/0e71835dbc08315523dc209915beeb303d717194/tools/lora_decode.py).
 
 ## lr2021-re
 

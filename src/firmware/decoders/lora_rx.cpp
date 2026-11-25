@@ -1,4 +1,4 @@
-#include "lora_rx.hpp"
+#include "firmware/decoders/lora_rx.hpp"
 
 #include <algorithm>
 #include <cmath>

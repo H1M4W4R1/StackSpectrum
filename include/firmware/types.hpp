@@ -28,7 +28,7 @@ struct Settings {
     uint8_t range = 80;
     uint8_t volume = 20;
     uint8_t brightness = 180;
-    uint8_t rotation = 3;
+    uint8_t reservedOrientation = 3; // Keep the existing NVS record layout.
     int8_t squelch = -85;
     uint8_t slicer = 35;
     uint8_t loraSf = 7;
@@ -59,7 +59,8 @@ struct RadioStatus {
     uint64_t bytes = 0;
     uint32_t drops = 0;
     uint32_t errors = 0;
-    uint32_t audioBlocks = 0;
+    uint32_t reconnects = 0;
+    bool needsUsbPowerCycle = false;
     bool streaming = false;
 };
 
@@ -69,14 +70,5 @@ struct Packet {
     uint8_t payload[255]{};
     uint8_t length = 0;
 };
-
-void startRadio(const Settings& settings);
-void configureRadio(const Settings& settings);
-bool getSpectrum(Spectrum& spectrum);
-bool getRadioStatus(RadioStatus& status);
-bool getPacket(Packet& packet);
-void setAudioRoute(bool enabled, uint8_t volume);
-uint32_t iqCenter(const Settings& settings);
-float binFrequency(const Spectrum& spectrum, int bin);
 
 }

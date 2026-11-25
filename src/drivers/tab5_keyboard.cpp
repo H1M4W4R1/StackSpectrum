@@ -1,0 +1,65 @@
+#include "drivers/tab5_keyboard.hpp"
+#include <Arduino.h>
+#include <Wire.h>
+#include <algorithm>
+
+namespace analyzer::tab5 {
+namespace {
+constexpr uint8_t kKeyboardAddress = 0x6d;
+bool keyboardPresent, i2cReady;
+
+bool keyboardWrite(uint8_t reg, uint8_t value) {
+    Wire.beginTransmission(kKeyboardAddress);
+    Wire.write(reg);
+    Wire.write(value);
+    return Wire.endTransmission() == 0;
+}
+
+bool keyboardRead(uint8_t reg, uint8_t* data, uint8_t length) {
+    Wire.beginTransmission(kKeyboardAddress);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(kKeyboardAddress, length) != length) return false;
+    for (int i = 0; i < length; ++i) data[i] = Wire.read();
+    return true;
+}
+
+}
+
+void beginKeyboard() {
+    i2cReady = Wire.begin(0, 1, 400000);
+    if (i2cReady) Wire.setTimeOut(12);
+}
+
+bool hasKeyboard() { return keyboardPresent; }
+
+void pollKeyboard(void (*onKey)(const char*)) {
+    if (!i2cReady) return;
+    const uint32_t now = millis();
+    static uint32_t next = 0;
+    if (static_cast<int32_t>(now - next) < 0) return;
+    next = now + (keyboardPresent ? 25 : 2000);
+    if (!keyboardPresent) {
+        Wire.beginTransmission(kKeyboardAddress);
+        if (Wire.endTransmission() != 0) return;
+        keyboardPresent = keyboardWrite(0x10, 2) && keyboardWrite(0x02, 0) &&
+                          keyboardWrite(0x01, 0) && keyboardWrite(0x00, 4);
+        if (keyboardPresent) Serial.println("KEYBOARD I2C attached at 0x6D");
+        return;
+    }
+    uint8_t count = 0;
+    if (!keyboardRead(0x02, &count, 1)) {
+        keyboardPresent = false;
+        return;
+    }
+    for (int i = 0; i < std::min(8, static_cast<int>(count)); ++i) {
+        uint8_t length = 0, data[18]{};
+        if (!keyboardRead(0x40, &length, 1) || length < 2 || length > 17) {
+            keyboardWrite(0x02, 0);
+            break;
+        }
+        if (keyboardRead(0x50, data, length)) onKey(reinterpret_cast<const char*>(data + 1));
+    }
+    if (count <= 8) keyboardWrite(0x01, 0);
+}
+
+}

@@ -1,6 +1,6 @@
 # Analizator widma na M5Stack Tab5
 
-Firmware Arduino dla ESP32-P4. Tab5 odbiera próbki IQ z RTL-SDR w USB-A, rysuje widmo i waterfall w LVGL oraz odtwarza demodulowany kanał. Klawiatura Tab5 korzysta z Ext.Port1 I²C. Domyślna orientacja jest pozioma, z klawiaturą pod ekranem.
+Firmware Arduino dla ESP32-P4. Tab5 odbiera próbki IQ z RTL-SDR w USB-A, rysuje widmo i waterfall w LVGL oraz odtwarza demodulowany kanał. Klawiatura Tab5 korzysta z Ext.Port1 I²C. Ekran jest ustawiony poziomo, z klawiaturą pod ekranem.
 
 ## Uruchomienie
 
@@ -19,7 +19,7 @@ Jeżeli po wgraniu przez USB Serial/JTAG Tab5 pozostał w trybie pobierania, uru
 | Widmo | Dotknij śladu, aby ustawić marker. `Peak Mkr` śledzi maksimum, `Freeze` zatrzymuje widok. Kreska turkusowa wskazuje częstotliwość kanału demodulacji. |
 | Audio | `Unmute` lub `M` włącza odsłuch. Po starcie oba wyjścia są wyciszone. Po włożeniu wtyku audio trafia do złącza 3,5 mm. |
 | Konfiguracja | `Settings` lub `S`. Ustawienia zapisują się w NVS, a wyciszenie wraca przy każdym starcie. |
-| Dekodowanie | `Packets` lub `P`. Presety 315/433,92 MHz wybierają dekoder EV1527, a 868,1/915 MHz wybierają LoRa. |
+| Dekodowanie | `Packets` lub `P` otwiera osobny tryb odbioru bez odsłuchu. Presety 315/433,92 MHz wybierają dekoder EV1527, a 868,1/915 MHz wybierają LoRa. Przycisk `Spectrum` przywraca poprzednią częstotliwość i stan odsłuchu. |
 
 Detektory obejmują Peak, uśrednianie mocy, Max Hold i przybliżony Quasi-Peak z pasmem 120 kHz. Odsłuch mono obsługuje WFM, NFM, AM, ASK, OOK, FSK przez dyskryminator częstotliwości oraz demodulację iloczynową DSB. Przepływ próbek, utracone bloki i błędy transferów USB widać w stopce.
 
@@ -30,7 +30,15 @@ Detektory obejmują Peak, uśrednianie mocy, Max Hold i przybliżony Quasi-Peak 
 - LoRa odbiera jawny nagłówek PHY, SF7–SF12 i pasma 62,5, 125 lub 250 kHz. Ustaw właściwą częstotliwość, SF i pasmo nadajnika. Dla 250 kHz ustaw próbkowanie co najmniej 1,024 MS/s. Panel pokazuje początek ładunku, a konsola USB wypisuje cały ładunek szesnastkowo. Zaszyfrowany ładunek LoRaWAN pozostaje zaszyfrowany.
 - Zgodność odbiorników zależy od układu tunera i profilu USB. Sterownik ma profile m.in. dla RTL-SDR Blog V3/V3c, V4, V4L i Nooelec NESDR SMArt V5. [Profile esp-rtl-sdr](https://github.com/hardcoreerik/esp-rtl-sdr/blob/bf99e997f396623c017ae7db213db5903950a208/docs/PROFILES.md)
 
-Monitor szeregowy pracuje z prędkością 115200. Polecenia `status`, `tune 433920000` i `usb-cycle` służą do diagnostyki odbiornika.
+Monitor szeregowy pracuje z prędkością 115200. Polecenie `status` pokazuje m.in. liczbę utrat połączenia USB, szczytowy poziom próbek PCM i licznik rotacji obrazu przez PPA. `usb-cycle` ponawia zasilanie odbiornika. `tone` odtwarza krótki sygnał kontrolny przy włączonym odsłuchu.
+
+## Struktura firmware
+
+- `src/drivers/` obsługuje USB SDR, ekran, audio i klawiaturę Tab5.
+- `src/ui/` zawiera ekran LVGL i panel ustawień.
+- `src/firmware/` zawiera DSP i zapis konfiguracji, a `src/firmware/decoders/` zawiera dekodery EV1527 i LoRa.
+
+Na rdzeniu 0 host USB i DSP pracują w osobnych zadaniach. Rdzeń 1 obsługuje LVGL i wyjście audio I²S. Zadania odbiornika przekazują sobie bufory IQ z metadanymi ciągłości strumienia. Sprzętowy DMA obsługuje USB i I²S, a PPA obraca fragmenty obrazu bezpośrednio do bufora skanowania DSI. [USB Scatter/Gather DMA](https://docs.espressif.com/projects/esp-idf/en/v5.5.5/esp32p4/api-reference/peripherals/usb_host/usb_host_notes_dwc_otg.html) · [Pixel-Processing Accelerator](https://docs.espressif.com/projects/esp-idf/en/release-v5.5/esp32p4/api-reference/peripherals/ppa.html)
 
 ## Zależności
 
