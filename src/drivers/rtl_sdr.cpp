@@ -153,7 +153,9 @@ void runUsb(void*) {
                 nextTry = millis() + 1250;
                 esp_rtl_sdr_set_freq_correction(handle, wanted.ppm);
                 const auto start = esp_rtl_sdr_start_hz(handle, iqCenter(wanted), kRates[wanted.rate]);
-                status.needsUsbPowerCycle = start == ESP_RTL_SDR_ERR_NO_DEVICE && millis() - waitingSince >= 8500;
+                // A faulted driver rejects further starts until the receiver detaches.
+                status.needsUsbPowerCycle = start == ESP_RTL_SDR_ERR_FAULT ||
+                    (start == ESP_RTL_SDR_ERR_NO_DEVICE && millis() - waitingSince >= 8500);
                 if (start == ESP_OK) {
                     lastStart = ESP_OK;
                     status.streaming = true;
@@ -259,8 +261,8 @@ void runUsb(void*) {
 }
 
 uint32_t iqCenter(const Settings& settings) { return settings.frequency + kRates[settings.rate] / 8; }
-float binFrequency(const Spectrum& spectrum, int bin) {
-    return spectrum.center + (bin - kBins / 2) * (static_cast<float>(spectrum.rate) / kBins);
+double binFrequency(const Spectrum& spectrum, int bin) {
+    return spectrum.center + (static_cast<double>(bin) / spectrum.bins - 0.5) * spectrum.rate;
 }
 
 void startRadio(const Settings& settings) {

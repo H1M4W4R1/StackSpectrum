@@ -9,6 +9,6 @@ bool getSpectrum(Spectrum& spectrum);
 bool getRadioStatus(RadioStatus& status);
 bool getPacket(Packet& packet);
 uint32_t iqCenter(const Settings& settings);
-float binFrequency(const Spectrum& spectrum, int bin);
+double binFrequency(const Spectrum& spectrum, int bin);
 
 }

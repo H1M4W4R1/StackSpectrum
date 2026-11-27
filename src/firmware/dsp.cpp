@@ -35,12 +35,14 @@ struct Dsp {
     alignas(16) float fft[2 * kFft]{};
     float window[kFft]{};
     float powers[kFft + 1]{};
-    float trace[kBins]{};
-    float quasi[kBins]{};
+    float trace[kQuasiPeakBins]{};
+    float quasi[kQuasiPeakBins]{};
     Spectrum spectrum;
     uint32_t lastPublish = 0, lastFft = 0;
     bool firstTrace = true;
     float charge = 0, decay = 0, meter = 0;
+    float qpEdgeWeight = 0;
+    int qpFullHalfBins = 0;
     unsigned qpStride = 1, qpPhase = 0;
     uint32_t tunedRate = 0;
     float mixerI[8]{}, mixerQ[8]{};
@@ -67,16 +69,23 @@ struct Dsp {
         if (streamRestart) spectrum.center = iqCenter(config);
         spectrum.rate = rate;
         spectrum.generation = config.generation;
+        spectrum.bins = config.detector == Detector::QuasiPeak ? kQuasiPeakBins : kBins;
+        spectrum.peak = 0;
         firstTrace = true;
         lastFft = 0;
-        std::fill_n(trace, kBins, kFloor);
-        std::fill_n(quasi, kBins, 0.0f);
+        std::fill_n(trace, spectrum.bins, kFloor);
+        std::fill_n(quasi, spectrum.bins, 0.0f);
         qpStride = std::max(1u, static_cast<unsigned>(rate / 500000));
         qpPhase = 0;
         const float seconds = static_cast<float>(qpStride * kFft) / rate;
-        charge = 1 - expf(-seconds / 0.001f);
-        decay = 1 - expf(-seconds / 0.550f);
-        meter = 1 - expf(-seconds / 0.100f);
+        charge = -expm1f(-seconds / 0.001f);
+        decay = -expm1f(-seconds / 0.550f);
+        meter = -expm1f(-seconds / 0.100f);
+        // FFT bins represent cells centered on their frequencies. Weight the cells
+        // cut by the edges of the 120 kHz measurement window.
+        const float half = 60000.0f * kFft / rate - 0.5f;
+        qpFullHalfBins = static_cast<int>(half);
+        qpEdgeWeight = half - qpFullHalfBins;
         decimateBy = config.demod == Demod::Wfm
             ? kRates[config.rate] / 256000
             : kRates[config.rate] / 64000;
@@ -164,22 +173,24 @@ struct Dsp {
         dsps_bit_rev_fc32(fft, kFft);
         const bool average = settings.detector == Detector::Average;
         const bool hold = settings.detector == Detector::MaxHold;
-        const int halfBandwidth = static_cast<int>(60000.0f * kFft / tunedRate);
         for (int i = 0; i < kFft; ++i) {
             const int j = (i + kFft / 2) % kFft;
             const float p = fft[2 * j] * fft[2 * j] + fft[2 * j + 1] * fft[2 * j + 1];
             powers[i + 1] = qp ? powers[i] + p : p;
         }
-        for (int i = 0; i < kBins; ++i) {
-            const int j = i * 2;
+        for (int i = 0; i < spectrum.bins; ++i) {
             if (qp) {
-                const int low = std::max(0, j - halfBandwidth);
-                const int highBin = std::min(kFft, j + halfBandwidth + 1);
-                const float amplitude = sqrtf(std::max(kFloor, (powers[highBin] - powers[low]) / 1.5f));
+                const int low = std::max(0, i - qpFullHalfBins);
+                const int high = std::min(kFft, i + qpFullHalfBins + 1);
+                const float left = low > 0 ? powers[low] - powers[low - 1] : 0;
+                const float right = high < kFft ? powers[high + 1] - powers[high] : 0;
+                const float bandPower = powers[high] - powers[low] + qpEdgeWeight * (left + right);
+                const float amplitude = sqrtf(std::max(kFloor, bandPower / 1.5f));
                 quasi[i] += (amplitude - quasi[i]) * (amplitude > quasi[i] ? charge : decay);
                 trace[i] += (quasi[i] - trace[i]) * meter;
                 continue;
             }
+            const int j = i * 2;
             const float power = std::max(powers[j + 1], powers[j + 2]);
             if (firstTrace) trace[i] = power;
             else if (average) trace[i] += (power - trace[i]) * 0.11f;
@@ -190,10 +201,11 @@ struct Dsp {
         lastPublish = now;
         spectrum.clipped = clipping > 8;
         float peak = -200;
-        for (int i = 0; i < kBins; ++i) {
+        const int edge = spectrum.bins * 12 / kBins, dc = spectrum.bins / kBins;
+        for (int i = 0; i < spectrum.bins; ++i) {
             spectrum.db[i] = (qp ? 20 : 10) * log10f(std::max(kFloor, trace[i]));
             // Ignore the ADC DC bin and the edge of the tuner passband in the peak marker.
-            if (i > 12 && i < kBins - 12 && abs(i - kBins / 2) > 1 && spectrum.db[i] > peak) {
+            if (i > edge && i < spectrum.bins - edge && abs(i - spectrum.bins / 2) > dc && spectrum.db[i] > peak) {
                 peak = spectrum.db[i];
                 spectrum.peak = i;
             }

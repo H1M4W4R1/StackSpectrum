@@ -17,13 +17,16 @@ If the Tab5 stays in download mode after uploading over USB Serial/JTAG, restart
 | --- | --- |
 | Tuning | Drag across the frequency readout to tune in increments of the selected step. Press and hold the readout, press `F`, or type a digit to open the on-screen keypad. Left and right arrows tune by one step. Up and down arrows tune by ten steps. |
 | Spectrum | Drag the plot horizontally to tune the receiver. Tap the trace to place a marker. Change the detector to resume peak tracking. `Freeze` pauses the view. The cyan line marks the demodulation frequency. |
+| Range and sweep | Tap `Range / Sweep` and enter the start and stop frequencies in MHz. `Apply fixed range` bounds manual tuning and shows the part of the range covered by the live receiver. `Start sweep` scans the full range repeatedly. |
 | View | Open the gear menu and choose `Spectrum`, `Waterfall`, or `Both` under `Display view`. |
 | Audio | Choose `Mute`, `Speaker`, or `Headphones` under `Audio output`. Press `M` to toggle audio. The Tab5 speaker shares its signal with the 3.5 mm jack, so headphones plugged in during `Speaker` mode also play audio. Audio starts muted. |
 | Settings | Tap the gear in the top-right corner or press `S` to open settings for the current mode. Settings are saved in NVS. Audio returns to muted on each startup. |
 | Packet decoding | Tap `Packets` or press `P` to open the full-screen packet receiver. Choose `OOK` or `LoRa` from the dropdown on the right. The 315 and 433.92 MHz presets select OOK. The 868.1 and 915 MHz presets select LoRa. The gear opens the selected decoder’s settings. Tap `Spectrum` to restore the analyzer’s settings and audio state. |
 | Keyboard LEDs | Cyan indicates an active IQ stream. Amber indicates waiting or reconnecting. Red indicates a USB-A power cycle. |
 
-The detectors include Peak, power averaging, Max Hold, and an approximate Quasi-Peak detector with a 120 kHz bandwidth. Mono audio supports WFM, NFM, AM, ASK, OOK, FSK through a frequency discriminator, and DSB through a product detector. The `status` serial command reports IQ throughput, dropped blocks, and USB transfer errors.
+MHz readouts show two decimal places. Manual tuning also supports finer keypad entries and tuning steps. A sweep retunes the SDR across the range and updates the trace and waterfall after each pass. The display shows progress by tuner step. Set the dwell from 100 to 2,000 ms per step. Higher sample rates cover more spectrum per step. A sweep pauses demodulated audio, and `Stop sweep` restores fixed tuning.
+
+The detectors include Peak, power averaging, Max Hold, and an approximate Quasi-Peak detector. Quasi-Peak evaluates 1,024 frequency points per live span with a 120 kHz measurement bandwidth. Quasi-Peak sweeps use a minimum dwell of 500 ms and a minimum sample rate of 1.024 MS/s. Mono audio supports WFM, NFM, AM, ASK, OOK, FSK through a frequency discriminator, and DSB through a product detector. The `status` serial command reports IQ throughput, dropped blocks, and USB transfer errors.
 
 ## EMI and decoders
 

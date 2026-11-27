@@ -5,6 +5,7 @@
 #include "drivers/tab5_keyboard.hpp"
 #include "firmware/decoders/ook.hpp"
 #include "firmware/settings.hpp"
+#include "firmware/sweep.hpp"
 
 #include <Arduino.h>
 #include <M5Unified.h>
@@ -38,6 +39,13 @@ const char* const kAudioOutputs[] = {"Mute", "Speaker", "Headphones"};
 
 Settings config;
 PacketReceiverSettings packetReceiver;
+SweepSettings sweepSettings, sweepDraft;
+SweepTrace sweep;
+bool sweeping = false, tileObserved = false;
+uint32_t tileSince = 0, lastTileFrame = 0;
+uint32_t sweptFrequencies[kQuasiPeakBins];
+enum class FrequencyField { Tune, Start, Stop };
+FrequencyField frequencyField = FrequencyField::Tune;
 DisplayView displayView;
 AudioOutput lastAudioOutput = AudioOutput::Mute;
 Spectrum spectrum;
@@ -53,7 +61,7 @@ lv_image_dsc_t waterImage{};
 unsigned waterHead = 0;
 uint16_t heatPalette[256];
 bool haveSpectrum = false, frozen = false, peakMarker = true;
-bool freshFrequency = false;
+bool freshFrequency = false, frequencyEdited = false;
 bool packetMode = false;
 int markerBin = 0, plotHeight = kGraphBottom - kPlotY;
 struct TuningGesture {
@@ -61,6 +69,7 @@ struct TuningGesture {
     lv_point_t start;
     uint32_t frequency;
     uint32_t preview;
+    uint32_t span;
     bool moved;
 };
 TuningGesture gesture{};
@@ -74,6 +83,10 @@ lv_color_t color(uint32_t hex) { return lv_color_hex(hex); }
 
 template <typename T> unsigned index(T value) { return static_cast<unsigned>(value); }
 
+uint8_t sweepRate() {
+    return config.detector == Detector::QuasiPeak ? std::max<uint8_t>(config.rate, 1) : config.rate;
+}
+
 Settings receiverSettings() {
     Settings receiver = config;
     if (packetMode) {
@@ -84,11 +97,20 @@ Settings receiverSettings() {
         receiver.detector = Detector::Peak;
         receiver.demod = Demod::Off;
         receiver.muted = true;
-    } else receiver.decoder = Decoder::Off;
+    } else {
+        receiver.decoder = Decoder::Off;
+        if (sweeping) {
+            receiver.rate = sweepRate();
+            receiver.frequency = sweep.center - kRates[receiver.rate] / 8;
+            receiver.muted = true;
+        }
+    }
     return receiver;
 }
 
 uint32_t& activeFrequency() { return packetMode ? packetReceiver.frequency : config.frequency; }
+uint32_t tuningMin() { return packetMode ? kMinFrequency : sweepSettings.start; }
+uint32_t tuningMax() { return packetMode ? kMaxFrequency : sweepSettings.stop; }
 uint8_t& activeStep() { return packetMode ? packetReceiver.step : config.step; }
 uint8_t& activeRate() { return packetMode ? packetReceiver.rate : config.rate; }
 int16_t& activeGain() { return packetMode ? packetReceiver.gain : config.gain; }
@@ -156,19 +178,47 @@ int yFor(float amplitude) {
     return static_cast<int>(std::clamp((top - amplitude) / config.range, 0.0f, 1.0f) * (plotHeight - 1));
 }
 
-uint32_t displayedFrequency() { return gesture.target ? gesture.preview : activeFrequency(); }
+uint32_t displayedFrequency() {
+    if (sweeping && !packetMode) return sweep.start + sweep.next * sweep.spacing;
+    return gesture.target ? gesture.preview : activeFrequency();
+}
 
-void drawLimit(lv_layer_t* layer, int left, int top, float low, float high, int base, uint32_t tint) {
-    const auto xFor = [&](float hz) {
+void plotBounds(double& low, double& high) {
+    if (sweeping) {
+        low = sweepSettings.start;
+        high = sweepSettings.stop;
+    } else {
+        const double rate = kRates[config.rate];
+        const double center = displayedFrequency() + rate / 8;
+        low = std::max<double>(sweepSettings.start, center - rate / 2);
+        high = std::min<double>(sweepSettings.stop, center + rate / 2);
+    }
+}
+
+struct PlotBins {
+    float first, width;
+};
+
+PlotBins plotBins(const Spectrum& frame) {
+    if (sweeping) return {0, static_cast<float>(frame.bins)};
+    double low, high;
+    plotBounds(low, high);
+    const double binsPerHz = static_cast<double>(frame.bins) / frame.rate;
+    return {static_cast<float>((low - frame.center) * binsPerHz + frame.bins / 2),
+            static_cast<float>((high - low) * binsPerHz)};
+}
+
+void drawLimit(lv_layer_t* layer, int left, int top, double low, double high, int base, uint32_t tint) {
+    const auto xFor = [&](double hz) {
         return left + static_cast<int>((hz - low) / (high - low) * (kPlotW - 1));
     };
-    constexpr float edge = 230e6f;
+    constexpr double edge = 230e6;
     const int firstY = top + yFor(base);
     const int secondY = top + yFor(base + 7);
-    if (low < edge && high >= 30e6f)
-        line(layer, xFor(std::max(low, 30e6f)), firstY, xFor(std::min(high, edge)), firstY, tint, 2);
-    if (high > edge && low <= 1000e6f)
-        line(layer, xFor(std::max(low, edge)), secondY, xFor(std::min(high, 1000e6f)), secondY, tint, 2);
+    if (low < edge && high >= 30e6)
+        line(layer, xFor(std::max(low, 30e6)), firstY, xFor(std::min(high, edge)), firstY, tint, 2);
+    if (high > edge && low <= 1000e6)
+        line(layer, xFor(std::max(low, edge)), secondY, xFor(std::min(high, 1000e6)), secondY, tint, 2);
     if (low < edge && high > edge) line(layer, xFor(edge), firstY, xFor(edge), secondY, tint, 2);
 }
 
@@ -184,12 +234,13 @@ void drawGraph(lv_event_t* event) {
         const int y = box.y1 + i * (plotHeight - 1) / 4;
         line(layer, box.x1, y, box.x2, y, kLine);
     }
-    const int tuneX = box.x1 + 3 * (kPlotW - 1) / 8;
-    line(layer, tuneX, box.y1, tuneX, box.y2, 0x28555c);
+    double low, high;
+    plotBounds(low, high);
+    if (!sweeping) {
+        const int tuneX = box.x1 + (displayedFrequency() - low) * (kPlotW - 1) / (high - low);
+        line(layer, tuneX, box.y1, tuneX, box.y2, 0x28555c);
+    }
     if (fieldUnits() && config.limits != Limit::Off) {
-        const float half = kRates[config.rate] / 2.0f;
-        const float center = displayedFrequency() + kRates[config.rate] / 8;
-        const float low = center - half, high = center + half;
         if (config.limits == Limit::ClassA || config.limits == Limit::Both)
             drawLimit(layer, box.x1, box.y1, low, high, 40, kAmber);
         if (config.limits == Limit::ClassB || config.limits == Limit::Both)
@@ -197,29 +248,43 @@ void drawGraph(lv_event_t* event) {
     }
     if (!haveSpectrum) return;
     const float offset = fieldUnits() ? config.calibration : 0;
-    const int shift = gesture.target ? (static_cast<int64_t>(config.frequency) - gesture.preview) *
-                                      (kPlotW - 1) / kRates[config.rate] : 0;
-    int previousX = box.x1 + shift, previousY = box.y1 + yFor(spectrum.db[0] + offset);
-    for (int i = 1; i < kBins; ++i) {
-        const int x = box.x1 + shift + i * (kPlotW - 1) / kBins;
+    const auto bins = plotBins(spectrum);
+    const float pixelsPerBin = (kPlotW - 1) / bins.width;
+    const auto xFor = [&](int bin) { return box.x1 + static_cast<int>((bin - bins.first) * pixelsPerBin); };
+    const int first = std::clamp(static_cast<int>(std::floor(bins.first)), 0, spectrum.bins - 1);
+    const int last = std::clamp(static_cast<int>(std::ceil(bins.first + bins.width)), first, spectrum.bins - 1);
+    int previousX = xFor(first), previousY = box.y1 + yFor(spectrum.db[first] + offset);
+    for (int i = first + 1; i <= last; ++i) {
+        const int x = xFor(i);
         const int y = box.y1 + yFor(spectrum.db[i] + offset);
         line(layer, previousX, previousY, x, y, kCyan);
         previousX = x;
         previousY = y;
     }
-    const int markerX = box.x1 + shift + markerBin * (kPlotW - 1) / kBins;
+    const int markerX = xFor(markerBin);
     const int markerY = box.y1 + yFor(spectrum.db[markerBin] + offset);
     line(layer, markerX, markerY - 5, markerX, markerY + 5, kAmber, 2);
     line(layer, markerX - 5, markerY, markerX + 5, markerY, kAmber, 2);
 }
 
 void updateFrequencyTicks() {
-    const double rate = kRates[config.rate], center = displayedFrequency() + rate / 8;
+    double low, high;
+    plotBounds(low, high);
     for (int i = 0; i <= 6; ++i) {
         char text[24];
-        snprintf(text, sizeof(text), "%.3f", (center + (i / 6.0 - 0.5) * rate) / 1e6);
+        snprintf(text, sizeof(text), "%.2f", (low + i / 6.0 * (high - low)) / 1e6);
         lv_label_set_text(tickLabels[i], text);
     }
+}
+
+void updateSweepProgress() {
+    char text[100];
+    const auto current = static_cast<unsigned long>(sweep.next / sweep.pointsPerTile + 1);
+    const auto total = static_cast<unsigned long>((sweep.points - 1) / sweep.pointsPerTile + 1);
+    snprintf(text, sizeof(text), "SWEEP  %.2f to %.2f MHz  |  %lu/%lu  |  %s",
+             sweepSettings.start / 1e6, sweepSettings.stop / 1e6, current, total,
+             fieldUnits() ? "dBuV/m estimated" : "dBFS");
+    lv_label_set_text(subtitleText, text);
 }
 
 void updateScales() {
@@ -229,15 +294,23 @@ void updateScales() {
         lv_label_set_text_fmt(lv_obj_get_child(rangeText, i), "%d",
                               config.reference + offset - i * config.range / 4);
     }
-    if (config.limits != Limit::Off && !fieldUnits()) {
+    if (sweeping) {
+        updateSweepProgress();
+    } else if (config.limits != Limit::Off && !fieldUnits()) {
         lv_label_set_text(subtitleText, "Set fixed gain and a field calibration offset to show CISPR 32 limits.");
     } else if (config.limits != Limit::Off) {
         lv_label_set_text_fmt(subtitleText, "CISPR 32 %s / 10 m / 30-1000 MHz   |   dBuV/m estimated",
                               kLimits[index(config.limits)]);
     } else {
+        double low, high;
+        plotBounds(low, high);
         lv_label_set_text_fmt(subtitleText, "SPAN  %lu kHz     |     %s",
-            static_cast<unsigned long>(kRates[config.rate] / 1000), fieldUnits() ? "dBuV/m estimated" : "dBFS");
+            static_cast<unsigned long>(std::lround((high - low) / 1000)), fieldUnits() ? "dBuV/m estimated" : "dBFS");
     }
+}
+
+double markerFrequency(int bin) {
+    return sweeping ? sweptFrequencies[bin] : binFrequency(spectrum, bin);
 }
 
 void updateMarker() {
@@ -245,17 +318,26 @@ void updateMarker() {
         lv_label_set_text(markerText, "");
         return;
     }
-    if (peakMarker) markerBin = spectrum.peak;
+    const auto bins = plotBins(spectrum);
+    const int first = std::clamp(static_cast<int>(std::ceil(bins.first)), 0, spectrum.bins - 1);
+    const int last = std::clamp(static_cast<int>(std::floor(bins.first + bins.width)), first, spectrum.bins - 1);
+    if (peakMarker) {
+        markerBin = spectrum.peak;
+        if (markerBin < first || markerBin > last)
+            markerBin = std::max_element(spectrum.db + first, spectrum.db + last + 1) - spectrum.db;
+    } else {
+        markerBin = std::clamp(markerBin, first, last);
+    }
     char text[75];
     const float level = spectrum.db[markerBin] + (fieldUnits() ? config.calibration : 0);
-    snprintf(text, sizeof(text), "%s   %.4f MHz    %+.1f %s", peakMarker ? "PEAK" : "MKR",
-             binFrequency(spectrum, markerBin) / 1e6, level, fieldUnits() ? "dBuV/m" : "dBFS");
+    snprintf(text, sizeof(text), "%s   %.2f MHz    %+.1f %s", peakMarker ? "PEAK" : "MKR",
+             markerFrequency(markerBin) / 1e6, level, fieldUnits() ? "dBuV/m" : "dBFS");
     lv_label_set_text(markerText, text);
 }
 
 void updateFrequency() {
     char text[36];
-    snprintf(text, sizeof(text), "%.6f MHz", displayedFrequency() / 1e6);
+    snprintf(text, sizeof(text), "%.2f MHz", displayedFrequency() / 1e6);
     lv_label_set_text(packetMode ? packetTuning : frequencyText, text);
 }
 
@@ -263,7 +345,7 @@ void updateHeader() {
     updateFrequency();
     if (!packetMode) updateScales();
     lv_label_set_text(detectorText, kDetector[index(config.detector)]);
-    lv_label_set_text(demodText, kDemod[index(config.demod)]);
+    lv_label_set_text(demodText, sweeping ? "Audio paused" : kDemod[index(config.demod)]);
     lv_dropdown_set_selected(packetDecoder, config.decoder == Decoder::LoRa ? 1 : 0);
 }
 
@@ -280,9 +362,16 @@ void clearTrace() {
     lv_label_set_text(clipText, "");
 }
 
+void beginSweepPass() {
+    const bool qp = config.detector == Detector::QuasiPeak;
+    sweep.begin(sweepSettings, kRates[sweepRate()], qp ? kQuasiPeakBins : kBins);
+    tileObserved = false;
+}
+
 void apply(bool newTrace = true, bool receiverChange = true) {
     if (newTrace) {
         ++config.generation;
+        if (sweeping) beginSweepPass();
         frozen = false;
         lv_label_set_text(freezeText, "Freeze");
         clearTrace();
@@ -298,9 +387,10 @@ void apply(bool newTrace = true, bool receiverChange = true) {
 }
 
 void tune(int64_t hz) {
-    hz = std::clamp<int64_t>(hz, 24000000, 1765000000);
+    hz = std::clamp<int64_t>(hz, tuningMin(), tuningMax());
     uint32_t& frequency = activeFrequency();
-    if (hz == frequency) return;
+    if (hz == frequency && (!sweeping || packetMode)) return;
+    if (!packetMode) sweeping = false;
     frequency = hz;
     peakMarker = true;
     apply();
@@ -308,6 +398,14 @@ void tune(int64_t hz) {
 
 void nudge(int units) {
     tune(activeFrequency() + units * static_cast<int64_t>(kSteps[activeStep()]));
+}
+
+void fitFixedRange() {
+    const auto rate = kRates[config.rate];
+    const auto low = std::max(sweepSettings.start, sweepSettings.stop - 5 * rate / 8);
+    const auto high = std::min(sweepSettings.stop, sweepSettings.start + 3 * rate / 8);
+    config.frequency = low <= high ? std::clamp(config.frequency, low, high)
+                                  : std::clamp(config.frequency, sweepSettings.start, sweepSettings.stop);
 }
 
 void setAudioOutput(AudioOutput selected) {
@@ -336,7 +434,8 @@ void closeOverlay() {
     shade = overlay = frequencyEntry = frequencyHint = audioOutputSelect = nullptr;
 }
 
-void panel(const char* title, int x, int y, int width, int height, const char* closeText = "Close") {
+void panel(const char* title, int x, int y, int width, int height,
+           const char* closeText = "Close", Handler close = [](lv_event_t*) { closeOverlay(); }) {
     closeOverlay();
     if (lv_dropdown_is_open(packetDecoder)) lv_dropdown_close(packetDecoder);
     if (gesture.target) {
@@ -351,36 +450,65 @@ void panel(const char* title, int x, int y, int width, int height, const char* c
     lv_obj_set_style_border_color(overlay, color(kLine), 0);
     lv_obj_set_style_radius(overlay, 8, 0);
     label(overlay, 26, 24, title, &lv_font_montserrat_36);
-    button(overlay, width - 134, 25, 106, 44, closeText, [](lv_event_t*) { closeOverlay(); });
+    button(overlay, width - 134, 25, 106, 44, closeText, close);
 }
+
+void showSweepSettings();
 
 void enterFrequency() {
     if (!frequencyEntry) return;
     const char* text = lv_textarea_get_text(frequencyEntry);
-    char* end;
-    const double mhz = strtod(text, &end);
-    if (*end || end == text || mhz < 24 || mhz > 1765) {
-        lv_label_set_text(frequencyHint, "Enter a frequency between 24 and 1765 MHz.");
+    const bool tuning = frequencyField == FrequencyField::Tune;
+    if (tuning && !frequencyEdited) {
+        closeOverlay();
         return;
     }
-    closeOverlay();
-    tune(llround(mhz * 1e6));
+    const auto low = tuning ? tuningMin() : kMinFrequency;
+    const auto high = tuning ? tuningMax() : kMaxFrequency;
+    char* end;
+    const double mhz = strtod(text, &end);
+    const char* decimal = strchr(text, '.');
+    if (*end || end == text || !std::isfinite(mhz) || mhz < low / 1e6 || mhz > high / 1e6 ||
+        (!tuning && decimal && strlen(decimal + 1) > 2)) {
+        char error[88];
+        snprintf(error, sizeof(error), tuning ? "Enter %.2f to %.2f MHz." : "Enter %.2f to %.2f MHz with up to 2 decimals.",
+                 low / 1e6, high / 1e6);
+        lv_label_set_text(frequencyHint, error);
+        return;
+    }
+    const auto hz = static_cast<uint32_t>(llround(mhz * 1e6));
+    if (tuning) {
+        closeOverlay();
+        tune(hz);
+    } else {
+        (frequencyField == FrequencyField::Start ? sweepDraft.start : sweepDraft.stop) = hz;
+        showSweepSettings();
+    }
 }
 
 void appendFrequencyDigit(char digit) {
     if (freshFrequency) lv_textarea_set_text(frequencyEntry, "");
     freshFrequency = false;
+    frequencyEdited = true;
     lv_textarea_add_char(frequencyEntry, digit);
 }
 
 void backspaceFrequency() {
     freshFrequency = false;
+    frequencyEdited = true;
     lv_textarea_delete_char(frequencyEntry);
 }
 
-void showFrequency() {
-    panel("Tune frequency", 365, 104, 550, 520);
-    frequencyHint = label(overlay, 27, 80, "24 to 1765 MHz", &lv_font_montserrat_16, kMuted);
+void showFrequency(FrequencyField field = FrequencyField::Tune) {
+    const bool tuning = field == FrequencyField::Tune;
+    panel(tuning ? "Tune frequency" : field == FrequencyField::Start ? "Start frequency" : "Stop frequency",
+          365, 104, 550, 520, tuning ? "Close" : "Back",
+          tuning ? +[](lv_event_t*) { closeOverlay(); } : +[](lv_event_t*) { showSweepSettings(); });
+    frequencyField = field;
+    char hint[80];
+    snprintf(hint, sizeof(hint), "%.2f to %.2f MHz", (tuning ? tuningMin() : kMinFrequency) / 1e6,
+             (tuning ? tuningMax() : kMaxFrequency) / 1e6);
+    frequencyHint = label(overlay, 27, 80, hint, &lv_font_montserrat_16, kMuted);
     frequencyEntry = lv_textarea_create(overlay);
     lv_obj_set_pos(frequencyEntry, 26, 109);
     lv_obj_set_size(frequencyEntry, 497, 63);
@@ -390,11 +518,13 @@ void showFrequency() {
     lv_obj_set_style_border_color(frequencyEntry, color(kLine), 0);
     lv_textarea_set_one_line(frequencyEntry, true);
     lv_textarea_set_accepted_chars(frequencyEntry, "0123456789.");
-    lv_textarea_set_max_length(frequencyEntry, 11);
+    lv_textarea_set_max_length(frequencyEntry, tuning ? 11 : 7);
     char text[20];
-    snprintf(text, sizeof(text), "%.6f", activeFrequency() / 1e6);
+    const auto hz = tuning ? activeFrequency() : field == FrequencyField::Start ? sweepDraft.start : sweepDraft.stop;
+    snprintf(text, sizeof(text), "%.2f", hz / 1e6);
     lv_textarea_set_text(frequencyEntry, text);
     freshFrequency = true;
+    frequencyEdited = false;
     lv_obj_add_event_cb(frequencyEntry, [](lv_event_t*) { freshFrequency = false; }, LV_EVENT_CLICKED, nullptr);
     static constexpr const char* keys[] = {"1","2","3","4","5","6","7","8","9",".","0","Back"};
     for (int i = 0; i < 12; ++i) {
@@ -405,29 +535,88 @@ void showFrequency() {
                 else appendFrequencyDigit(*key);
             }, const_cast<char*>(keys[i]));
     }
-    button(overlay, 26, 447, 158, 48, "Clear", [](lv_event_t*) { lv_textarea_set_text(frequencyEntry, ""); });
+    button(overlay, 26, 447, 158, 48, "Clear", [](lv_event_t*) {
+        frequencyEdited = true;
+        lv_textarea_set_text(frequencyEntry, "");
+    });
     button(overlay, 195, 447, 328, 48, "Apply frequency", [](lv_event_t*) { enterFrequency(); }, nullptr, kCyan);
+}
+
+void showSweepSettings() {
+    panel("Frequency range & sweep", 280, 130, 720, 460);
+    label(overlay, 26, 92, "Start frequency", &lv_font_montserrat_16, kMuted);
+    label(overlay, 370, 92, "Stop frequency", &lv_font_montserrat_16, kMuted);
+    char text[24];
+    snprintf(text, sizeof(text), "%.2f MHz", sweepDraft.start / 1e6);
+    button(overlay, 26, 119, 324, 55, text, [](lv_event_t*) { showFrequency(FrequencyField::Start); },
+           nullptr, kInk, &lv_font_montserrat_24);
+    snprintf(text, sizeof(text), "%.2f MHz", sweepDraft.stop / 1e6);
+    button(overlay, 370, 119, 324, 55, text, [](lv_event_t*) { showFrequency(FrequencyField::Stop); },
+           nullptr, kInk, &lv_font_montserrat_24);
+    label(overlay, 26, 200, "Dwell per tuner step", &lv_font_montserrat_16, kMuted);
+    auto* dwell = label(overlay, 100, 235, "", &lv_font_montserrat_24);
+    lv_label_set_text_fmt(dwell, "%lu ms", static_cast<unsigned long>(sweepDraft.dwellMs));
+    auto adjustDwell = [](lv_event_t* event) {
+        auto* text = static_cast<lv_obj_t*>(lv_event_get_user_data(event));
+        const int change = lv_obj_get_x(lv_event_get_target_obj(event)) < lv_obj_get_x(text) ? -100 : 100;
+        sweepDraft.dwellMs = std::clamp<int>(static_cast<int>(sweepDraft.dwellMs) + change,
+                                            kMinSweepDwell, kMaxSweepDwell);
+        lv_label_set_text_fmt(text, "%lu ms", static_cast<unsigned long>(sweepDraft.dwellMs));
+    };
+    button(overlay, 26, 225, 55, 49, "-", adjustDwell, dwell);
+    button(overlay, 241, 225, 55, 49, "+", adjustDwell, dwell);
+    frequencyHint = label(overlay, 26, 310, "Quasi-Peak sweep uses at least 500 ms and 1.024 MS/s.",
+                          &lv_font_montserrat_16, kMuted);
+    auto commit = [](lv_event_t* event) {
+        if (sweepDraft.start >= sweepDraft.stop) {
+            lv_label_set_text(frequencyHint, "Start frequency must be lower than stop frequency.");
+            return;
+        }
+        sweepSettings = sweepDraft;
+        fitFixedRange();
+        sweeping = lv_event_get_user_data(event) != nullptr;
+        peakMarker = true;
+        closeOverlay();
+        apply();
+    };
+    button(overlay, 26, 377, 245, 53, "Apply fixed range", commit, nullptr, kInk, &lv_font_montserrat_20);
+    button(overlay, 449, 377, 245, 53, sweeping ? "Restart sweep" : "Start sweep", commit,
+           &sweepDraft, kCyan, &lv_font_montserrat_20);
+    if (sweeping) {
+        button(overlay, 282, 377, 155, 53, "Stop sweep", [](lv_event_t*) {
+            sweeping = false;
+            closeOverlay();
+            apply();
+        }, nullptr, kInk, &lv_font_montserrat_20);
+    }
 }
 
 void tuneByTouch(lv_event_t* event) {
     const auto code = lv_event_get_code(event);
     auto* target = lv_event_get_current_target_obj(event);
+    const bool fromGraph = target == graph;
     lv_point_t point{};
     lv_indev_get_point(lv_indev_active(), &point);
     if (code == LV_EVENT_PRESSED) {
-        gesture = {target, point, activeFrequency(), activeFrequency(), false};
+        uint32_t span = 0;
+        if (fromGraph) {
+            double low, high;
+            plotBounds(low, high);
+            span = high - low;
+        }
+        gesture = {target, point, activeFrequency(), activeFrequency(), span, false};
         return;
     }
     if (gesture.target != target) return;
-    const bool fromGraph = target == graph;
     if (code == LV_EVENT_PRESSING) {
         const int dx = point.x - gesture.start.x;
         const int dy = point.y - gesture.start.y;
         gesture.moved |= std::abs(dx) >= 10 || std::abs(dy) >= 10;
         if (!gesture.moved) return;
-        const int64_t change = fromGraph ? -static_cast<int64_t>(dx) * kRates[config.rate] / (kPlotW - 1)
+        if (sweeping && !packetMode) return;
+        const int64_t change = fromGraph ? -static_cast<int64_t>(dx) * gesture.span / (kPlotW - 1)
             : static_cast<int64_t>(std::lround(dx / 20.0)) * kSteps[activeStep()];
-        const auto preview = std::clamp<int64_t>(gesture.frequency + change, 24000000, 1765000000);
+        const auto preview = std::clamp<int64_t>(gesture.frequency + change, tuningMin(), tuningMax());
         if (gesture.preview != preview) {
             gesture.preview = preview;
             updateFrequency();
@@ -452,8 +641,10 @@ void tuneByTouch(lv_event_t* event) {
         tune(completed.preview);
         return;
     }
-    if (code == LV_EVENT_RELEASED && fromGraph && !completed.moved) {
-        markerBin = std::clamp<int>((completed.start.x - kPlotX) * kBins / kPlotW, 0, kBins - 1);
+    if (code == LV_EVENT_RELEASED && fromGraph && !completed.moved && haveSpectrum) {
+        const auto bins = plotBins(spectrum);
+        markerBin = std::clamp<int>(bins.first + (completed.start.x - kPlotX) * bins.width / (kPlotW - 1),
+                                    0, spectrum.bins - 1);
         peakMarker = false;
         updateMarker();
     }
@@ -521,7 +712,11 @@ void layoutPlots() {
 void changeOption(Option option, int value) {
     bool reset = false;
     switch (option) {
-        case Option::Rate: activeRate() = value; reset = true; break;
+        case Option::Rate:
+            activeRate() = value;
+            if (!packetMode) fitFixedRange();
+            reset = true;
+            break;
         case Option::Step: activeStep() = value; break;
         case Option::Gain: activeGain() = kGains[value]; reset = true; break;
         case Option::Detector:
@@ -670,7 +865,7 @@ void updatePacketLog() {
     size_t start = 0;
     for (size_t i = 0; i < packetCount; ++i) {
         const auto& p = receivedPackets[(packetNext + receivedPackets.size() - 1 - i) % receivedPackets.size()];
-        start += snprintf(lines + start, sizeof(lines) - start, "%.6f MHz    %s%s", p.frequency / 1e6, p.text,
+        start += snprintf(lines + start, sizeof(lines) - start, "%.2f MHz    %s%s", p.frequency / 1e6, p.text,
                           i + 1 < packetCount ? "\n" : "");
         if (start >= sizeof(lines) - 1) break;
     }
@@ -726,7 +921,7 @@ void buildPacketPage() {
     lv_obj_set_style_text_font(packetDecoder, &lv_font_montserrat_24, LV_PART_MAIN);
     label(packetPage, 28, 140, "Receiver presets", &lv_font_montserrat_16, kMuted);
     static uint32_t presets[] = {315000000, 433920000, 868100000, 915000000};
-    static const char* const captions[] = {"315 MHz", "433.92 MHz", "868.1 MHz", "915 MHz"};
+    static const char* const captions[] = {"315.00 MHz", "433.92 MHz", "868.10 MHz", "915.00 MHz"};
     for (int i = 0; i < 4; ++i) {
         button(packetPage, 28 + i * 164, 167, 152, 48, captions[i], [](lv_event_t* event) {
             const uint32_t hz = *static_cast<const uint32_t*>(lv_event_get_user_data(event));
@@ -758,9 +953,14 @@ void buildSpectrumPage() {
         requestOption(Option::Detector, (index(config.detector) + 1) % std::size(kDetector));
     }, nullptr, kInk, &lv_font_montserrat_24);
     demodText = button(spectrumPage, 726, 66, 200, 56, "", [](lv_event_t*) {
+        if (sweeping) return;
         config.demod = static_cast<Demod>((index(config.demod) + 1) % 8);
         apply();
     }, nullptr, kInk, &lv_font_montserrat_24);
+    button(spectrumPage, 938, 66, 168, 56, "Range / Sweep", [](lv_event_t*) {
+        sweepDraft = sweepSettings;
+        showSweepSettings();
+    }, nullptr, kCyan, &lv_font_montserrat_16);
     subtitleText = label(spectrumPage, 28, 134, "", &lv_font_montserrat_16, kMuted);
     markerText = label(spectrumPage, 684, 134, "", &lv_font_montserrat_16, kAmber);
     clipText = label(spectrumPage, 1014, 134, "", &lv_font_montserrat_16, kRed);
@@ -822,8 +1022,8 @@ void buildUi() {
 void drawFrame(const Spectrum& frame) {
     int low = plotHeight - 1, high = 0;
     const auto includeTrace = [&](const Spectrum& view) {
-        for (float db : view.db) {
-            const int y = yFor(db + (fieldUnits() ? config.calibration : 0));
+        for (int i = 0; i < view.bins; ++i) {
+            const int y = yFor(view.db[i] + (fieldUnits() ? config.calibration : 0));
             low = std::min(low, y);
             high = std::max(high, y);
         }
@@ -846,8 +1046,10 @@ void drawFrame(const Spectrum& frame) {
         // Write just the newest row. Its mirror keeps the visible window contiguous across wrap.
         waterHead = (waterHead + kWaterRows - 1) % kWaterRows;
         auto* row = waterPixels + waterHead * kWaterW;
+        const auto bins = plotBins(frame);
         for (int x = 0; x < kWaterW; ++x) {
-            const float db = frame.db[x * kBins / kWaterW];
+            const int bin = std::clamp<int>(bins.first + x * bins.width / kWaterW, 0, frame.bins - 1);
+            const float db = frame.db[bin];
             const int level = std::clamp(static_cast<int>((db - config.reference + config.range) * 255 / config.range), 0, 255);
             row[x] = row[x + kWaterRows * kWaterW] = heatPalette[level];
         }
@@ -856,10 +1058,38 @@ void drawFrame(const Spectrum& frame) {
     }
 }
 
+void pollSweep(Spectrum& tile, uint32_t now) {
+    if (!radio.streaming) {
+        tileObserved = false;
+        return;
+    }
+    if (frozen || !getSpectrum(tile) || tile.generation != config.generation || tile.center != sweep.center) return;
+    if (!tileObserved || now - lastTileFrame > 250) {
+        tileSince = now;
+        tileObserved = true;
+    }
+    lastTileFrame = now;
+    sweep.frame.clipped |= tile.clipped;
+    const uint32_t dwell = config.detector == Detector::QuasiPeak ?
+        std::max(sweepSettings.dwellMs, kQuasiPeakSweepDwell) : sweepSettings.dwellMs;
+    if (now - tileSince < dwell) return;
+    if (sweep.append(tile)) {
+        std::copy_n(sweep.frequency, sweep.frame.bins, sweptFrequencies);
+        drawFrame(sweep.frame);
+        beginSweepPass();
+    }
+    tileObserved = false;
+    ++config.generation;
+    configureRadio(receiverSettings());
+    updateFrequency();
+    updateSweepProgress();
+}
+
 void key(const char* name) {
     Serial.printf("KEY %s\n", name);
     if (!strcasecmp(name, "ESC")) {
-        if (shade) closeOverlay();
+        if (frequencyEntry && frequencyField != FrequencyField::Tune) showSweepSettings();
+        else if (shade) closeOverlay();
         else setPacketMode(false);
         return;
     }
@@ -944,7 +1174,7 @@ void serialCommand(const char* command) {
             static_cast<unsigned long>(radio.drops), static_cast<unsigned long>(radio.errors),
             static_cast<unsigned long>(radio.reconnects),
             static_cast<unsigned long>(haveSpectrum ? spectrum.sequence : 0),
-            haveSpectrum ? binFrequency(spectrum, spectrum.peak) : 0, haveSpectrum ? spectrum.db[spectrum.peak] : -150.0,
+            haveSpectrum ? markerFrequency(spectrum.peak) : 0, haveSpectrum ? spectrum.db[spectrum.peak] : -150.0,
             peakMarker ? "peak" : "manual", index(receiver.detector),
             showsWaterfall(), kViews[index(waterPixels ? displayView : DisplayView::Spectrum)], receiver.muted,
             kAudioOutputs[index(receiver.muted ? AudioOutput::Mute : audioOutput())],
@@ -976,7 +1206,7 @@ namespace analyzer::ui {
 
 bool begin() {
     vTaskPrioritySet(nullptr, 2);
-    config = loadSettings(displayView, packetReceiver);
+    config = loadSettings(displayView, packetReceiver, sweepSettings);
     if (!tab5::beginDisplay(config.brightness)) return false;
     tab5::beginKeyboard();
     tab5::beginAudio();
@@ -999,9 +1229,11 @@ void update() {
     tab5::pollKeyboard(key, radioIndicator());
     tab5::pollAudio();
     const uint32_t now = millis();
-    if (!packetMode && !shade && !gesture.moved) {
+    static Spectrum frame;
+    if (!packetMode && sweeping) {
+        pollSweep(frame, now);
+    } else if (!packetMode && !shade && !gesture.moved) {
         if (!radio.streaming && haveSpectrum && !frozen) clearTrace();
-        static Spectrum frame;
         if (!frozen && radio.streaming && now - traceTime >= kTraceIntervalMs &&
             getSpectrum(frame) && frame.generation == config.generation) {
             traceTime = now;
@@ -1028,7 +1260,7 @@ void update() {
     }
     if (saveAt && static_cast<int32_t>(now - saveAt) >= 0) {
         saveAt = 0;
-        saveSettings(config, displayView, packetReceiver);
+        saveSettings(config, displayView, packetReceiver, sweepSettings);
     }
     const uint32_t next = lv_timer_handler();
     if (optionChange.pending) {

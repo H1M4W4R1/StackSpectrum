@@ -7,6 +7,9 @@ namespace analyzer {
 
 constexpr int kBins = 512;
 constexpr int kFft = 1024;
+constexpr int kQuasiPeakBins = kFft;
+constexpr uint32_t kMinFrequency = 24000000, kMaxFrequency = 1765000000;
+constexpr uint32_t kMinSweepDwell = 100, kMaxSweepDwell = 2000, kQuasiPeakSweepDwell = 500;
 constexpr uint32_t kRates[] = {256000, 1024000, 2048000};
 constexpr uint32_t kSteps[] = {1000, 5000, 12500, 25000, 100000, 1000000};
 constexpr uint32_t kAudioRate = 32000;
@@ -17,6 +20,12 @@ enum class Demod : uint8_t { Off, Wfm, Nfm, Am, Ask, Ook, Fsk, Dsb };
 enum class Decoder : uint8_t { Off, FixedCode, LoRa };
 enum class Limit : uint8_t { Off, ClassB, ClassA, Both };
 enum class DisplayView : uint8_t { Spectrum, Waterfall, Both };
+
+struct SweepSettings {
+    uint32_t start = kMinFrequency;
+    uint32_t stop = kMaxFrequency;
+    uint32_t dwellMs = 100;
+};
 
 struct PacketReceiverSettings {
     uint32_t frequency = 433920000;
@@ -53,11 +62,12 @@ struct Settings {
 };
 
 struct Spectrum {
-    float db[kBins];
+    float db[kQuasiPeakBins];
     uint32_t center = 0;
     uint32_t rate = 0;
     uint16_t generation = 0;
     uint32_t sequence = 0;
+    uint16_t bins = kBins;
     uint16_t peak = 0;
     uint8_t clipped = 0;
 };
